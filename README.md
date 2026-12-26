@@ -2,32 +2,44 @@
 
 ## In 30 seconds
 
-**Question:** Using the public BOTS v3 dataset in Splunk, can one analyst trace a web attack campaign from the first scan to stolen cloud credentials?
+**Question:** Using the public BOTS v3 dataset in Splunk, which alerts are a real attack and which are normal activity?
 
-**Finding:** 5 SPL rules flagged each stage: a scanner making 2,207 requests across 1,023 paths, an Apache Struts RCE (CVE-2017-9805) that led to a UID 0 backdoor account and a reverse shell, 21 unique suspicious froth.ly subdomains from one host, and 32 successful IAM credential pulls from the AWS metadata service. Findings map to 10 MITRE ATT&CK techniques across 8 tactics.
+**Finding:** 5 SPL rules, 1 real attack. Rule 02 found a web server break-in: a Struts exploit (likely CVE-2017-9791), a local privilege escalation exploit that gave root, a UID 0 backdoor account and a reverse shell. The attack was run from a staff laptop that had already been taken over after a phishing email. The other 4 rules most likely flagged normal activity: web browsing, Chrome's start-up DNS checks, Splunk's own scripts and the AWS SSM agent.
 
-**Recommendation:** Patch public-facing apps (the Struts fix had been out for over 11 months), enforce IMDSv2 and rotate the EC2 role credentials. Add WAF rate limiting, per-host DNS baselines, and process command-line logging so LOLBin alerts can be tied to real commands.
+**Recommendation:** Patch the Struts application and rebuild the server and the laptop. Tune the 4 noisy rules before using them: group DNS by source address, exclude known command lines, and check which program made a request before calling it theft.
 
-**Skills shown:** Splunk Enterprise, SPL, HTTP, DNS, Windows and AWS log analysis, attack chain reconstruction, MITRE ATT&CK, incident reporting.
+**Skills shown:** Splunk Enterprise, SPL, HTTP, DNS, Windows and AWS log analysis, attack timeline reconstruction, false positive analysis, MITRE ATT&CK, incident reporting.
 
-**Start here:** [IR-002 Apache Struts RCE](ir-reports/IR-002-Apache-Struts-RCE.md), the full chain from exploit to reverse shell, rebuilt command by command.
+**Start here:** [IR-002 Apache Struts RCE](ir-reports/IR-002-Apache-Struts-RCE.md), the full attack from first command to root, rebuilt command by command.
 
 ---
 
-A hands-on SOC analyst portfolio project demonstrating threat detection, investigation, and incident response using Splunk Enterprise and the BOTS v3 (Boss of the SOC) dataset. Five SPL detection rules covering a real-world web attack chain, from initial reconnaissance through exploitation, privilege escalation, exfiltration, and cloud credential theft, each backed by an investigation-led IR report mapped to MITRE ATT&CK.
+A hands-on SOC analyst portfolio project using Splunk Enterprise and the BOTS v3 (Boss of the SOC) dataset. Five SPL detection rules, each with an investigation report that says what the alert really was.
+
+## Corrections, December 2026
+
+The first version of this lab called all five alerts attacks. The reports were rechecked against the logs, using the copy of BOTS v3 in the TryHackMe Splunk 3 room, and corrected:
+
+- **IR-001:** none of the five addresses is shown scanning. It looks like normal browsing.
+- **IR-002:** the attack is real, but the CVE, the times (one hour late), the attacker's origin and the way root was gained were wrong.
+- **IR-003:** the random DNS names are very likely Chrome starting up, not data theft.
+- **IR-004:** the WMIC and reg.exe commands are harmless and likely come from Splunk's own scripts.
+- **IR-005:** the AWS metadata requests are likely the normal SSM agent, not credential theft.
 
 ---
 
 ## Contents
 
 - [In 30 seconds](#in-30-seconds)
+- [Corrections, December 2026](#corrections-december-2026)
 - [Lab Overview](#lab-overview)
 - [Environment](#environment)
 - [Dataset](#dataset)
 - [Detection Rules](#detection-rules)
 - [Incident Reports](#incident-reports)
 - [MITRE ATT&CK Coverage](#mitre-attck-coverage)
-- [Attack Chain Narrative](#attack-chain-narrative)
+- [What Happened](#what-happened)
+- [What These Rules Missed](#what-these-rules-missed)
 - [Repository Structure](#repository-structure)
 - [Related Projects](#related-projects)
 
@@ -41,7 +53,7 @@ A hands-on SOC analyst portfolio project demonstrating threat detection, investi
 | **Dataset** | BOTS v3 (Boss of the SOC v3) |
 | **Detection Rules** | 5 SPL analytics rules |
 | **IR Reports** | 5 investigation-led reports |
-| **MITRE Techniques** | 10 techniques across 8 tactics |
+| **Result** | 1 real attack, 4 likely false positives |
 | **Attack Surface** | Web application, Windows endpoints, AWS cloud |
 
 ---
@@ -78,97 +90,90 @@ Splunk Enterprise was installed natively on the Windows host (not virtualised) t
 
 ## Detection Rules
 
-Five SPL analytics rules covering distinct attack techniques across web, endpoint, DNS, and cloud attack surfaces.
+Five SPL analytics rules across web, endpoint, DNS and cloud logs. The technique is what each rule looks for, not proof that it happened.
 
-| # | Rule | Technique | MITRE ID | Sourcetype | Severity |
-|---|------|-----------|----------|------------|----------|
-| 01 | [Web Reconnaissance](detection-rules/SPL-Rule-01-Web-Recon.md) | Active Scanning | T1595.002 | stream:http | Medium |
-| 02 | [Apache Struts RCE](detection-rules/SPL-Rule-02-Struts-RCE.md) | Exploit Public-Facing Application | T1190 | stream:http | Critical |
-| 03 | [DNS Exfiltration](detection-rules/SPL-Rule-03-DNS-Exfiltration.md) | Exfiltration Over DNS | T1048.003 | stream:dns | High |
-| 04 | [Suspicious LOLBin Execution](detection-rules/SPL-Rule-04-Suspicious-Process.md) | Windows Command Shell | T1059.003 | wineventlog:security | Medium |
-| 05 | [AWS IMDS Credential Theft](detection-rules/SPL-Rule-05-AWS-Metadata-Abuse.md) | Cloud Instance Metadata API | T1552.005 | stream:http | Critical |
+| # | Rule | Looks for | MITRE ID | Sourcetype | What it found |
+|---|------|-----------|----------|------------|---------------|
+| 01 | [Web Reconnaissance](detection-rules/SPL-Rule-01-Web-Recon.md) | Active Scanning | T1595.002 | stream:http | Likely normal browsing |
+| 02 | [Apache Struts RCE](detection-rules/SPL-Rule-02-Struts-RCE.md) | Exploit Public-Facing Application | T1190 | stream:http | **Real attack** |
+| 03 | [DNS Exfiltration](detection-rules/SPL-Rule-03-DNS-Exfiltration.md) | Exfiltration Over DNS | T1048.003 | stream:dns | Very likely Chrome |
+| 04 | [Suspicious LOLBin Execution](detection-rules/SPL-Rule-04-Suspicious-Process.md) | Windows Command Shell | T1059.003 | wineventlog:security | Likely Splunk's own scripts |
+| 05 | [AWS Metadata Requests](detection-rules/SPL-Rule-05-AWS-Metadata-Abuse.md) | Cloud Instance Metadata API | T1552.005 | stream:http | Likely the AWS SSM agent |
 
-### Rule Highlights
+### Rule Highlight
 
-**Rule 02: Apache Struts RCE (CVE-2017-9805)**  
-Detects OGNL expression injection in HTTP POST bodies targeting Apache Struts REST plugin endpoints. Fires on presence of `OgnlContext`, `ProcessBuilder`, or `Runtime.exec` patterns in `form_data`, none of which appear in legitimate application traffic. This rule detected a complete attack chain including backdoor account creation and reverse shell establishment.
-
-**Rule 05: AWS IMDS Credential Theft**  
-Detects successful queries to the AWS Instance Metadata Service at `169.254.169.254` targeting IAM security credential endpoints. Filters on HTTP 200 responses only, which eliminates probing attempts and focuses on confirmed credential retrieval. This technique was used in the 2019 Capital One breach.
+**Rule 02: Apache Struts RCE**  
+Looks for OGNL expressions such as `OgnlContext` and `ProcessBuilder` in HTTP form data. The payload sits in the `name` form field of a Struts Showcase page, which fits CVE-2017-9791 (S2-048). No log names the CVE, so this is likely, not proven.
 
 ---
 
 ## Incident Reports
 
-All five reports are investigation-led: each documents the SPL queries used during the investigation, the evidence returned, and how findings drove the next investigative step. Reports are not alert summaries; they reconstruct the analyst's decision-making process.
+Each report shows the SPL used, the evidence returned and how that led to the conclusion.
 
-| Report | Title | Severity | MITRE |
-|--------|-------|----------|-------|
-| [IR-001](ir-reports/IR-001-Web-Reconnaissance.md) | Web Reconnaissance: Active Scanning Detected | Medium | T1595.002 |
-| [IR-002](ir-reports/IR-002-Apache-Struts-RCE.md) | Apache Struts RCE: Full Attack Chain (CVE-2017-9805) | Critical | T1190 |
-| [IR-003](ir-reports/IR-003-DNS-Exfiltration.md) | DNS Exfiltration via Froth.ly Subdomains | High | T1048.003 |
-| [IR-004](ir-reports/IR-004-LOLBin-Execution.md) | LOLBin Execution: WMIC and reg.exe Abuse | Medium | T1059.003 |
-| [IR-005](ir-reports/IR-005-AWS-IMDS-Credential-Theft.md) | AWS Instance Metadata Service Credential Theft | Critical | T1552.005 |
-
-### IR-002: Attack Chain Summary
-
-IR-002 documents the most complete attack sequence in the lab. The attacker at `192.168.8.103` exploited CVE-2017-9805 against an unpatched Apache Struts instance at `192.168.9.30`, then executed the following post-exploitation sequence entirely via injected OS commands:
-
-```
-id → groups → cat /etc/passwd → useradd (UID 0 backdoor) →
-uname -a → drop kernel exploit → decode exploit →
-compile exploit → establish reverse shell to 45.77.53.176:8088
-```
-
-Full command extraction, timeline reconstruction, and IOC documentation in [IR-002](ir-reports/IR-002-Apache-Struts-RCE.md).
+| Report | Conclusion | Severity | MITRE |
+|--------|------------|----------|-------|
+| [IR-001](ir-reports/IR-001-Web-Reconnaissance.md) | Web scanning alert: no scanning found | Informational | T1595.002, not confirmed |
+| [IR-002](ir-reports/IR-002-Apache-Struts-RCE.md) | Apache Struts break-in, followed to root | Critical | T1190 |
+| [IR-003](ir-reports/IR-003-DNS-Exfiltration.md) | Random DNS names: very likely Chrome | Informational | T1048.003, not confirmed |
+| [IR-004](ir-reports/IR-004-LOLBin-Execution.md) | WMIC and reg.exe: likely Splunk's own scripts | Informational | T1059.003, not confirmed |
+| [IR-005](ir-reports/IR-005-AWS-IMDS-Credential-Theft.md) | AWS metadata requests: likely the SSM agent | Informational | T1552.005, not confirmed |
 
 ---
 
 ## MITRE ATT&CK Coverage
 
-![MITRE ATT&CK Navigator Layer](screenshots/Splunk-SOC-Lab-MITRE-Layer.png)
-
 **Navigator layer:** [Splunk-SOC-Lab-MITRE-Layer.json](mitre-navigator/Splunk-SOC-Lab-MITRE-Layer.json)  
 Load via [ATT&CK Navigator](https://mitre-attack.github.io/attack-navigator/) → Open Existing Layer → Upload from local.
+
+**Seen in the attack (IR-002)**
+
+| Tactic | Technique | ID |
+|--------|-----------|-----|
+| Initial Access | Exploit Public-Facing Application | T1190 |
+| Execution | Unix Shell | T1059.004 |
+| Persistence | Create Local Account | T1136.001 |
+| Privilege Escalation | Exploitation for Privilege Escalation | T1068 |
+| Command & Control | Ingress Tool Transfer | T1105 |
+| Command & Control | Non-Application Layer Protocol | T1095 |
+
+**Looked for by the other rules, not confirmed**
 
 | Tactic | Technique | ID |
 |--------|-----------|-----|
 | Reconnaissance | Active Scanning: Vulnerability Scanning | T1595.002 |
-| Initial Access | Exploit Public-Facing Application | T1190 |
-| Execution | Windows Command Shell | T1059.003 |
-| Execution | Windows Management Instrumentation | T1047 |
-| Persistence | Create Local Account | T1136.001 |
-| Defence Evasion | Modify Registry | T1112 |
-| Credential Access | Cloud Instance Metadata API | T1552.005 |
-| Command & Control | Ingress Tool Transfer | T1105 |
-| Command & Control | Application Layer Protocol: Web | T1071.001 |
 | Exfiltration | Exfiltration Over Alternative Protocol: DNS | T1048.003 |
+| Execution | Windows Command Shell | T1059.003 |
+| Credential Access | Cloud Instance Metadata API | T1552.005 |
 
 ---
 
-## Attack Chain Narrative
+## What Happened
 
-The BOTS v3 dataset contains a coherent attack campaign. The five detection rules and reports in this lab map to distinct phases of that campaign:
+All times are UTC on 20 August 2018, as Splunk shows them.
 
 ```
-RECONNAISSANCE          INITIAL ACCESS         EXECUTION
-IR-001                  IR-002                 IR-002 / IR-004
-Web scanning            Apache Struts RCE      OS commands via
-192.168.3.130           CVE-2017-9805          OGNL injection +
-172.16.197.137          192.168.8.103          LOLBin execution
-     │                       │                      │
-     └───────────────────────┘                      │
-              Scanning identified                    │
-              Struts endpoint                        │
-                                                     ▼
-EXFILTRATION            CREDENTIAL ACCESS       PERSISTENCE
-IR-003                  IR-005                  IR-002
-DNS tunnelling          AWS IMDS query          Backdoor account
-BSTOLL-L →              172.31.12.76 →          tomcat7 (UID 0)
-froth.ly subdomains     EC2InstanceRole creds   Reverse shell C2
+09:48  Phishing emails sent to staff from 45.77.53.176
+10:01  FYODOR-L (staff laptop) runs the malicious file and connects to 45.77.53.176
+10:43  hdoor.exe on FYODOR-L scans the server network
+11:05  FYODOR-L exploits Struts on the web server (192.168.9.30)
+11:13  Reverse shell from the server to 45.77.53.176:8088
+11:16  Privilege escalation exploit gives root
+11:24  Backdoor account tomcat7 created with UID 0
+11:44  A small archive is downloaded from the server to FYODOR-L
 ```
 
-IR-001 and IR-002 are explicitly linked: the scanner `172.16.197.137` identified the Struts endpoint during reconnaissance before exploitation. IR-002 and IR-005 are linked: root access via Struts RCE on an EC2 instance enables direct IMDS queries for credential theft.
+IR-002 has the full timeline and its limits. IR-001, IR-003, IR-004 and IR-005 are not part of this attack.
+
+---
+
+## What These Rules Missed
+
+The recheck also showed activity in the dataset that none of the five rules looks for:
+
+- The phishing emails and the malicious file that started the attack.
+- A leaked AWS key (`web_admin`), public on GitHub, used for 576 failed attempts to start servers. A separate incident.
+- A public S3 bucket where a stranger replaced the company's website file. The site was loading a crypto miner soon after. That the swap caused it is likely, not proven.
 
 ---
 
@@ -198,7 +203,7 @@ Splunk-SOC-Lab/
     ├── splunk-install-verified.png
     ├── botsv3-ingestion-verified.png
     ├── spl-detection-rules-verified.png
-    └── Splunk-SOC-Lab-MITRE-Layer.png
+    └── Splunk-SOC-Lab-MITRE-Layer.png (first version, before the corrections)
 ```
 
 ---
@@ -211,7 +216,7 @@ This lab is part of a portfolio of hands-on SOC analyst projects:
 |---------|-------|------|
 | AD SOC Detection Lab | Active Directory attacks, KQL, Elastic SIEM, 7 IR reports | [github.com/atharva-acharya/AD-SOC-Detection-Lab](https://github.com/atharva-acharya/AD-SOC-Detection-Lab) |
 | Microsoft Sentinel Detection Lab | Azure SIEM, KQL analytics rules, Windows Security Events via AMA, 5 IR reports | [github.com/atharva-acharya/Sentinel-Detection-Lab](https://github.com/atharva-acharya/Sentinel-Detection-Lab) |
-| Splunk SIEM Investigation Lab | Splunk SPL, BOTS v3, web attack chain, cloud threats | This repository |
+| Splunk SIEM Investigation Lab | Splunk SPL, BOTS v3, web attack investigation, false positive analysis | This repository |
 
 ---
 

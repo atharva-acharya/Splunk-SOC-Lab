@@ -4,6 +4,8 @@
 **Sourcetype:** stream:dns  
 **Index:** botsv3  
 
+> **Corrected December 2026.** The first version called the random froth.ly names suspicious; a recheck of the logs showed they are very likely Chrome testing the network.
+
 ## Detection Logic
 ```spl
 index=botsv3 sourcetype="stream:dns"
@@ -15,29 +17,35 @@ index=botsv3 sourcetype="stream:dns"
 ```
 
 ## Rule Rationale
-Detects potential DNS exfiltration by identifying hosts generating high volumes 
-of unique subdomain queries against a single parent domain. Legitimate services 
-resolve a small set of known subdomains. An endpoint querying 15+ unique 
-subdomains against one domain — particularly with randomly generated names — 
-is consistent with data being encoded into DNS queries for exfiltration.
+Looks for possible DNS exfiltration: many unique subdomains under one parent
+domain. A hit is only a lead. Internal names and browser network checks add to
+the count. The query groups by `host`, which is the sensor, not always the sender.
 
 ## Threshold Justification
-- unique_subdomains > 15: Eliminates legitimate CDN and cloud service DNS 
-  patterns while catching exfiltration tools that generate unique per-query 
-  subdomains
+- unique_subdomains > 15: A starting point to shorten the list. Its false
+  positive and miss rates have not been measured
 
-## Key Indicators (BSTOLL-L)
+## Key Indicators
 | Query | Assessment |
 |-------|-----------|
 | splunk.froth.ly | Legitimate |
 | wpad.froth.ly | Legitimate (WPAD autoconfiguration) |
-| bcemkuoyfkjb.froth.ly | Suspicious — random string |
-| yffrqrjdlrvmvea.froth.ly | Suspicious — random string |
-| yiyieotucqytfkp.froth.ly | Suspicious — random string |
+| bcemkuoyfkjb.froth.ly | Very likely Chrome start-up check |
+| yffrqrjdlrvmvea.froth.ly | Very likely Chrome start-up check |
+| yiyieotucqytfkp.froth.ly | Very likely Chrome start-up check |
+
+## Known False Positives
+- Chrome looks up three random 7 to 15 letter names at start-up, and when the
+  IP address or DNS settings change
+- Laptop sensors that record each other's traffic, which puts names under the
+  wrong `host`
+
+## Tuning Idea (not tested)
+Group by `src_ip`, and label bursts of three random names that follow a fresh
+Chrome start.
 
 ## Response Actions
-1. Capture and decode subdomain strings for exfiltrated data
-2. Identify process on BSTOLL-L generating DNS queries
-3. Check volume and timing of queries for automated tool signature
-4. Block outbound DNS to froth.ly subdomains at perimeter
-5. Investigate BSTOLL-L for malware or compromised credentials
+1. Find the sender by `src_ip`, not `host`
+2. Check for a fresh Chrome start or a network change just before the lookups
+3. Check reply codes, volume and timing of the queries
+4. Escalate if the names do not fit these patterns

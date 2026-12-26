@@ -1,26 +1,30 @@
-# IR-004 — LOLBin Execution: WMIC and reg.exe Abuse
+# IR-004: WMIC and reg.exe Alert: Splunk's Own Scripts (Likely)
 
 | Field | Detail |
 |-------|--------|
 | **Incident ID** | IR-004 |
 | **Date** | 2018-08-20 |
-| **Severity** | Medium |
-| **Status** | Closed |
-| **MITRE ATT&CK** | T1059.003 — Windows Command Shell, T1112 — Modify Registry |
+| **Severity** | Informational |
+| **Status** | Closed: false positive |
+| **MITRE ATT&CK** | T1059.003: Windows Command Shell (what the rule watches; no attack found in the alerted commands) |
 | **Analyst** | Atharva Acharya |
 | **Dataset** | BOTS v3 (index=botsv3) |
+
+> **Corrected December 2026.** The first version said the WMIC and reg.exe launches fitted post-exploitation and that command lines were not captured. A recheck of the logs showed the command lines are in the 4688 events. They are harmless queries, likely run by Splunk's own Windows add-on scripts.
 
 ---
 
 ## 1. Executive Summary
 
-On 2018-08-20, Windows Security event logs captured elevated execution of living-off-the-land binaries (LOLBins) across multiple internal Windows hosts. Analysis of EventCode 4688 (process creation) identified `WMIC.exe` and `reg.exe` executing in close temporal proximity on the same hosts — a pattern inconsistent with normal user behaviour and consistent with attacker use of built-in Windows tools to evade endpoint detection. LOLBin abuse is a primary technique used by threat actors to avoid triggering antivirus and EDR solutions, as these tools are signed Microsoft binaries with legitimate uses. Detection requires behavioural baselining rather than signature-based approaches.
+SPL Rule 04 flagged hosts running `cmd.exe`, `WMIC.exe` and `reg.exe` close together. All 536 WMIC launches are `wmic os get LocalDateTime /value`. All 523 reg.exe launches are `reg query` on the Uninstall keys. All were started by `cmd.exe` under the machine account.
+
+The commands are harmless (proven). That they all come from Splunk's own Windows add-on scripts is likely, but not proven for each event. The alert is a false positive.
 
 ---
 
 ## 2. Detection
 
-**Initial Alert:** SPL Rule 04 — Suspicious LOLBin Execution (T1059.003)
+**Initial Alert:** SPL Rule 04: Suspicious LOLBin Execution (T1059.003)
 
 **Detection Query:**
 ```spl
@@ -37,17 +41,15 @@ index=botsv3 sourcetype="wineventlog:security" EventCode=4688
 | table _time, host, distinct_tools, count
 ```
 
-The rule detected multiple hosts executing two or more LOLBins within a 5-minute window — a statistically anomalous pattern that warrants investigation.
+The rule fires when a host runs two or more of the three programs within 5 minutes. It does not read the command line. The tools are worth watching because attackers can use them too.
 
 ---
 
 ## 3. Investigation
 
-### 3.1 LOLBin Execution Volume Baseline
+### 3.1 Execution Volume
 
-The investigation began by establishing the overall execution profile of high-risk binaries across the dataset.
-
-**Query — Process execution counts by binary:**
+**Query: process execution counts by binary**
 ```spl
 index=botsv3 sourcetype="wineventlog:security" EventCode=4688
 | stats count by New_Process_Name
@@ -55,66 +57,31 @@ index=botsv3 sourcetype="wineventlog:security" EventCode=4688
 | head 15
 ```
 
-Key findings:
-- `cmd.exe`: 1,091 executions — too noisy for standalone detection
-- `WMIC.exe`: 536 executions — elevated; legitimate WMIC usage is typically low frequency
-- `reg.exe`: 523 executions — elevated; interactive registry modification is uncommon in normal operations
+- `cmd.exe`: 1,091 executions, too noisy to alert on alone
+- `WMIC.exe`: 536 executions
+- `reg.exe`: 523 executions
 
-### 3.2 Host-Level Analysis
+A high count alone does not show abuse. The command lines had to be read.
 
-**Query — Hosts with both WMIC and reg.exe execution:**
+### 3.2 Command Lines and Parent Process
+
+**Query: group each launch by command line and parent**
 ```spl
-index=botsv3 sourcetype="wineventlog:security" EventCode=4688
-| where New_Process_Name IN (
-    "C:\\Windows\\System32\\wbem\\WMIC.exe",
-    "C:\\Windows\\System32\\reg.exe"
-  )
-| stats dc(New_Process_Name) as tool_count values(New_Process_Name) as tools by host
-| where tool_count >= 2
+index=botsv3 sourcetype=wineventlog* EventCode=4688 (New_Process_Name=*WMIC.exe OR New_Process_Name=*reg.exe)
+| eval k=case(like(Process_Command_Line,"%LocalDateTime%"),"wmic time",like(Process_Command_Line,"%query%Uninstall%"),"reg query Uninstall",true(),"OTHER")
+| stats count dc(host) by k Creator_Process_Name
 ```
 
-Multiple hosts were identified executing both binaries, narrowing the scope of investigation to those with the tightest temporal correlation between executions.
+| Program | Launches (4688) | Command | Parent |
+|---------|-----------------|---------|--------|
+| WMIC.exe | 536 of 536 | `wmic os get LocalDateTime /value` | cmd.exe |
+| reg.exe | 523 of 523 | `reg query` on Uninstall keys | cmd.exe |
 
-### 3.3 Process Lineage Investigation
+Both commands only read information. One reads the system time. The other lists installed software.
 
-**Query — Parent processes spawning LOLBins:**
-```spl
-index=botsv3 sourcetype="wineventlog:security" EventCode=4688
-| where New_Process_Name IN (
-    "C:\\Windows\\System32\\wbem\\WMIC.exe",
-    "C:\\Windows\\System32\\reg.exe"
-  )
-| stats count by Creator_Process_Name, New_Process_Name
-| sort -count
-```
+### 3.3 Link to Splunk's Scripts
 
-Parent process analysis is critical for LOLBin investigations — `WMIC.exe` spawned by `explorer.exe` is likely a user action; `WMIC.exe` spawned by `cmd.exe` which was itself spawned by a suspicious parent is a different risk profile entirely.
-
-### 3.4 WMIC Abuse Context
-
-`WMIC.exe` is abused by threat actors for multiple purposes within the BOTS v3 attack scenario:
-
-- **Remote execution:** `wmic /node: process call create` — execute processes on remote hosts
-- **AV enumeration:** `wmic /namespace:\\root\securitycenter2 path antivirusproduct` — identify installed security products
-- **System information gathering:** `wmic os get caption` — enumerate OS details
-- **Process listing:** `wmic process list brief` — identify running processes and security tools
-
-### 3.5 reg.exe Abuse Context
-
-`reg.exe` command-line registry manipulation is commonly used for:
-
-- **Persistence:** Adding entries to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-- **Defence evasion:** Disabling Windows Defender via registry keys
-- **Credential access:** Querying SAM hive for password hashes
-- **Configuration tampering:** Modifying security tool registry settings
-
-**Query — Registry activity correlation:**
-```spl
-index=botsv3 sourcetype="wineventlog:security" EventCode=4688
-| where New_Process_Name="C:\\Windows\\System32\\reg.exe"
-| table _time, host, Process_Command_Line
-| sort _time
-```
+Sysmon shows the same commands (476 WMIC and 461 reg.exe launches). Only 7 of the Sysmon parent lines name the `Splunk_TA_windows` script folder directly. The rest show a `cmd.exe` child. The link to Splunk for those rests on the identical pattern, so it is likely, not proven.
 
 ---
 
@@ -122,20 +89,21 @@ index=botsv3 sourcetype="wineventlog:security" EventCode=4688
 
 | Time (UTC) | Event |
 |------------|-------|
-| 2018-08-20 (multiple) | cmd.exe executions across multiple hosts |
-| 2018-08-20 (multiple) | WMIC.exe executions — 536 total across dataset |
-| 2018-08-20 (multiple) | reg.exe executions — 523 total across dataset |
-| 2018-08-20 (multiple) | Co-execution of multiple LOLBins on same hosts within 5-minute windows |
+| 2018-08-20 (through the day) | WMIC.exe time queries, 536 total |
+| 2018-08-20 (through the day) | reg.exe Uninstall key queries, 523 total |
 
 ---
 
 ## 5. Findings
 
-- **WMIC.exe** (536 executions) and **reg.exe** (523 executions) were executed at elevated frequency across the dataset
-- Multiple hosts exhibited **co-execution** of two or more LOLBins within 5-minute windows — anomalous versus normal administrative baselines
-- LOLBin usage is consistent with **post-exploitation activity** — an attacker who has gained initial access using signed Windows tools to avoid triggering AV/EDR
-- The volume of `cmd.exe` execution (1,091) suggests **scripted or automated activity** rather than interactive user sessions
-- Without process command line logging enabled, full attribution of LOLBin activity to specific attacker commands is limited — this represents a **detection visibility gap**
+- All WMIC and reg.exe command lines in the 4688 events are the two read-only queries above (proven)
+- Splunk's own add-on scripts are the likely source (not proven for each event)
+- The 1,091 `cmd.exe` launches were not checked one by one
+- No persistence, registry change or remote execution appears in these WMIC and reg.exe commands
+- **Real attacker activity was missed.** Windows commands run by the attacker exist on FYODOR-L in this dataset, and this rule did not single them out:
+  - 10:08:17 and 10:08:35: new local user `svcvnc` created and made administrator
+  - 10:09:44: scheduled task `Updater` created to run as SYSTEM
+  - 10:43:10: `hdoor.exe` scanned 192.168.9.1 to 192.168.9.50
 
 ---
 
@@ -143,21 +111,22 @@ index=botsv3 sourcetype="wineventlog:security" EventCode=4688
 
 | Technique | ID | Detail |
 |-----------|----|--------|
-| Windows Command Shell | T1059.003 | cmd.exe used to chain LOLBin execution |
-| Windows Management Instrumentation | T1047 | WMIC.exe for remote execution and enumeration |
-| Modify Registry | T1112 | reg.exe for persistence and defence evasion |
-| Masquerading | T1036 | Use of signed Microsoft binaries to evade detection |
+| Windows Command Shell | T1059.003 | What the rule watches. The alerted commands are benign |
 
 ---
 
 ## 7. Recommendations
 
-1. **Enable process command line logging** — EventCode 4688 without command line parameters provides limited forensic value; enable via Group Policy: `Computer Configuration > Administrative Templates > System > Audit Process Creation`
-2. **Deploy Sysmon** — EventID 1 with full command line and parent process tracking provides significantly richer LOLBin detection capability
-3. **Baseline LOLBin execution** — establish per-host and per-user execution profiles for WMIC, reg.exe, and cmd.exe; alert on deviation
-4. **Alert on WMIC remote execution** — any `wmic /node:` invocation targeting a remote host should trigger an alert
-5. **Monitor reg.exe Run key modification** — autorun key modifications via reg.exe should be treated as high priority
-6. **Consider AppLocker/WDAC policies** — restrict WMIC.exe execution to administrators only in environments where user access is not required
+1. **Exclude the known command lines, not whole programs.** Excluding all of WMIC or reg.exe would hide misuse. Possible tuned search (not tested):
+
+```spl
+index=botsv3 sourcetype="wineventlog:security" EventCode=4688 (New_Process_Name=*WMIC.exe OR New_Process_Name=*reg.exe)
+| where NOT (like(Process_Command_Line,"%os get LocalDateTime%") OR like(Process_Command_Line,"%query%Uninstall%"))
+| table _time, host, Creator_Process_Name, Process_Command_Line
+```
+
+2. **Tighten the exclusion** to the exact command lines and the script parent where the logs show it (not tested). The wildcard patterns above are broad.
+3. **Add separate rules** for new local accounts, additions to the Administrators group and new scheduled tasks (not tested).
 
 ---
 
@@ -165,9 +134,8 @@ index=botsv3 sourcetype="wineventlog:security" EventCode=4688
 
 | Type | Value |
 |------|-------|
-| Suspicious binaries | C:\Windows\System32\wbem\WMIC.exe |
-| Suspicious binaries | C:\Windows\System32\reg.exe |
-| Suspicious binaries | C:\Windows\System32\cmd.exe |
-| Event source | wineventlog:security (EventCode 4688) |
-| Detection method | Co-execution of multiple LOLBins within 5-minute window |
-| Visibility gap | Process command line parameters not captured in this dataset |
+| Alerted binaries | C:\Windows\System32\wbem\WMIC.exe, C:\Windows\System32\reg.exe, C:\Windows\System32\cmd.exe |
+| Benign command | wmic os get LocalDateTime /value |
+| Benign command | reg query on the Uninstall keys |
+| Event source | wineventlog:security (EventCode 4688), Sysmon |
+| Verdict | False positive; Splunk add-on scripts (likely) |

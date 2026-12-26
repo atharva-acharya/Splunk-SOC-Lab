@@ -1,26 +1,30 @@
-# IR-005 — AWS Instance Metadata Service (IMDS) Credential Theft
+# IR-005: AWS Metadata Requests: Likely the SSM Agent, Not Theft
 
 | Field | Detail |
 |-------|--------|
 | **Incident ID** | IR-005 |
 | **Date** | 2018-08-20 |
-| **Severity** | Critical |
-| **Status** | Closed |
-| **MITRE ATT&CK** | T1552.005 — Unsecured Credentials: Cloud Instance Metadata API |
+| **Severity** | Informational |
+| **Status** | Closed: benign (likely) |
+| **MITRE ATT&CK** | T1552.005: Unsecured Credentials: Cloud Instance Metadata API (what the rule watches; no theft found) |
 | **Analyst** | Atharva Acharya |
 | **Dataset** | BOTS v3 (index=botsv3) |
+
+> **Corrected December 2026.** The first version said an attacker stole the EC2 role credentials after the Struts attack. A recheck of the logs showed steady requests that are likely the Amazon SSM agent, none from the hacked server, and no sign of theft.
 
 ---
 
 ## 1. Executive Summary
 
-On 2018-08-20, HTTP traffic analysis identified multiple internal hosts successfully querying the AWS Instance Metadata Service (IMDS) at `169.254.169.254` for IAM security credentials. The primary source, `172.31.12.76`, made 32 successful requests to `/latest/meta-data/iam/security-credentials/EC2InstanceRole`, retrieving temporary AWS access keys associated with the `EC2InstanceRole` IAM role. Successful retrieval of these credentials grants the attacker the same AWS API permissions as the EC2 instance role — potentially including access to S3 buckets, RDS databases, and other AWS services depending on the role's permission set. This technique was used in the 2019 Capital One breach, resulting in exfiltration of over 100 million customer records. The presence of this activity in conjunction with the Struts RCE identified in IR-002 suggests the attacker pivoted from server compromise to cloud credential theft as part of a broader data exfiltration objective.
+Five server addresses asked the AWS Instance Metadata Service (IMDS) at `169.254.169.254` for the credentials of the `EC2InstanceRole` IAM role. They used the client `aws-sdk-go/1.12.20` and asked steadily through the day.
+
+The likely source is the normal Amazon SSM agent. The logs do not link the request to a process. No sign of theft was found. None of the requests came from `hoth`, the server hacked in IR-002.
 
 ---
 
 ## 2. Detection
 
-**Initial Alert:** SPL Rule 05 — AWS IMDS Credential Theft (T1552.005)
+**Initial Alert:** SPL Rule 05: AWS IMDS Abuse (T1552.005)
 
 **Detection Query:**
 ```spl
@@ -32,22 +36,22 @@ index=botsv3 sourcetype="stream:http" dest_ip="169.254.169.254"
 | table src_ip, uri_path, status, count
 ```
 
-The rule detected successful HTTP 200 responses from the metadata service to queries targeting IAM credential endpoints — the definitive indicator of credential retrieval.
+The rule returns successful requests for credentials and other metadata. A 200 response shows the request was answered. It does not show who used the result or why.
 
 ---
 
 ## 3. Investigation
 
-### 3.1 Confirming Credential Access
+### 3.1 Request Counts
 
-The investigation first established the full scope of IMDS queries to determine whether credential retrieval was successful or merely attempted.
-
-**Query — All IMDS queries with response codes:**
+**Query: all IMDS queries with response codes**
 ```spl
 index=botsv3 sourcetype="stream:http" dest_ip="169.254.169.254"
 | stats count by src_ip, uri_path, status
 | sort -count
 ```
+
+Selected rows:
 
 | src_ip | uri_path | status | count |
 |--------|----------|--------|-------|
@@ -58,63 +62,44 @@ index=botsv3 sourcetype="stream:http" dest_ip="169.254.169.254"
 | 172.31.12.76 | /latest/meta-data/iam/security-credentials/EC2InstanceRole | 200 | 32 |
 | 172.16.0.178 | /latest/meta-data/iam/security-credentials/EC2InstanceRole | 200 | 17 |
 
-The HTTP 200 responses to `/latest/meta-data/iam/security-credentials/EC2InstanceRole` confirm successful credential retrieval. The 301 redirect from the non-trailing-slash path followed by a 200 response is the standard IMDS query pattern — this is automated tooling, not manual browser access.
+### 3.2 Which Client Asked
 
-### 3.2 Understanding the Credential Exposure
-
-The AWS IMDS returns temporary credentials in the following JSON format when queried successfully:
-
-```json
-{
-  "Code": "Success",
-  "LastUpdated": "2018-08-20T...",
-  "Type": "AWS-HMAC",
-  "AccessKeyId": "ASIA...",
-  "SecretAccessKey": "...",
-  "Token": "...",
-  "Expiration": "..."
-}
-```
-
-These temporary credentials — `AccessKeyId`, `SecretAccessKey`, and `Token` — can be used immediately with the AWS CLI or SDK to perform any API action permitted by the `EC2InstanceRole` policy. Without knowing the exact permissions attached to `EC2InstanceRole`, the worst-case scenario includes read/write access to all S3 buckets, RDS access, EC2 control plane operations, and IAM privilege escalation.
-
-### 3.3 Query Volume Analysis
-
-**Query — IMDS query frequency over time:**
+**Query: requests by server and client**
 ```spl
-index=botsv3 sourcetype="stream:http" dest_ip="169.254.169.254"
-  src_ip="172.31.12.76"
-| bucket _time span=5m
-| stats count by _time
-| sort _time
+index=botsv3 sourcetype=stream:http dest_ip=169.254.169.254
+| eval cred=if(like(uri_path,"%security-credentials/EC2%"),1,0)
+| stats count sum(cred) min(_time) max(_time) by host src_ip http_user_agent
 ```
 
-32 credential queries from a single source in a concentrated timeframe is not consistent with normal application behaviour. Legitimate applications typically query IMDS once on startup and cache the credentials until near-expiry. Repeated queries suggest either a script cycling credentials or tooling designed to harvest and exfiltrate them.
+| Server | IP | Role credential reads | First to last (all SDK metadata requests) |
+|--------|----|-----------------------|-------------------------------------------|
+| mars | 172.31.12.76 | 32 | 09:06 to 15:16 |
+| gacrux | 172.16.0.178 | 17 | 09:45 to 15:17 |
+| gacrux | 172.16.0.127 | 10 | 09:05 to 15:14 |
+| gacrux | 172.16.0.13 | 10 | 09:07 to 15:14 |
+| gacrux | 172.16.0.145 | 3 | 13:37 to 14:19 |
 
-### 3.4 Relationship to IR-002
+- All five used `aws-sdk-go/1.12.20`
+- On mars the 32 credential reads run from 09:10 to 15:10, with a median gap of 10 minutes
+- `amazon-ssm-agent`, a Go program, runs as root on five mars and gacrux servers
+- `curl` also asked for `instance-id` only, on six servers
 
-**Query — Correlating IMDS queries with Struts RCE activity:**
+This steady pattern fits a background agent. Because no log ties a request to a process, this is likely, not proven.
+
+### 3.3 Relationship to IR-002
+
+No metadata request came from `hoth` (192.168.9.30). On 172.31.12.76 (mars), credential reads began at 09:10, about two hours before the Struts attack. The logs give no link between these requests and that attack.
+
+### 3.4 CloudTrail Check
+
+**Query: any use of the role in CloudTrail**
 ```spl
-index=botsv3 sourcetype="stream:http"
-| where (dest_ip="169.254.169.254" AND src_ip="172.31.12.76")
-   OR (dest_ip="192.168.9.30" AND src_ip="192.168.8.103")
-| table _time, src_ip, dest_ip, uri_path
-| sort _time
+index=botsv3 sourcetype=aws:cloudtrail EC2InstanceRole
+| eval used=if(like('userIdentity.arn',"%EC2InstanceRole%"),"CALLER","mentioned")
+| stats count by used eventName sourceIPAddress
 ```
 
-The Struts RCE in IR-002 gave the attacker root access to `192.168.9.30`. An attacker with root access on an EC2 instance can query the metadata service directly. While the IMDS queries originate from `172.31.12.76` rather than `192.168.9.30`, the `172.31.12.x` subnet is the AWS internal subnet range, suggesting `172.31.12.76` may be the internal AWS IP of the compromised instance. The attack chain hypothesis is: Struts RCE → root on EC2 instance → IMDS query → IAM credential theft → AWS lateral movement.
-
-### 3.5 CloudTrail Correlation
-
-**Query — AWS API activity following credential retrieval:**
-```spl
-index=botsv3 sourcetype="aws:cloudtrail"
-| stats count by userAgent, eventName, sourceIPAddress
-| sort -count
-| head 15
-```
-
-CloudTrail logs in the dataset should be reviewed for API calls made using the `EC2InstanceRole` credentials after the IMDS queries — this would confirm whether the stolen credentials were actively used for lateral movement within AWS.
+`EC2InstanceRole` never appears as the caller. Limit: CloudTrail does not normally record S3 object reads, so this does not rule out every use.
 
 ---
 
@@ -122,22 +107,21 @@ CloudTrail logs in the dataset should be reviewed for API calls made using the `
 
 | Time (UTC) | Event |
 |------------|-------|
-| 2018-08-20 ~12:05 | Struts RCE gives attacker root on EC2 instance (IR-002) |
-| 2018-08-20 (sustained) | 172.31.12.76 queries /latest/meta-data/instance-id (121 times) |
-| 2018-08-20 (sustained) | 172.31.12.76 queries /latest/meta-data/iam/security-credentials/EC2InstanceRole (32 successful retrievals) |
-| 2018-08-20 (sustained) | 172.16.0.178 also retrieves EC2InstanceRole credentials (17 times) |
-| 2018-08-20 (post-retrieval) | Suspected use of stolen credentials for AWS API access (CloudTrail review required) |
+| 2018-08-20 09:05 | First SDK metadata requests (172.16.0.127) |
+| 2018-08-20 09:10 to 15:10 | 172.31.12.76 reads the role credentials 32 times |
+| 2018-08-20 about 11:05 | Struts attack on hoth begins (IR-002, separate server) |
+| 2018-08-20 15:17 | Last SDK metadata request (172.16.0.178) |
 
 ---
 
 ## 5. Findings
 
-- **Successful IAM credential retrieval** from IMDS was confirmed via HTTP 200 responses to `/latest/meta-data/iam/security-credentials/EC2InstanceRole`
-- **Two internal hosts** (`172.31.12.76` and `172.16.0.178`) retrieved credentials — scope is wider than a single compromised instance
-- **32 credential retrievals** from `172.31.12.76` indicates automated or scripted activity, not application startup caching
-- The IMDS endpoint was accessible without authentication — **IMDSv1 was in use**, which does not require session tokens and is trivially exploitable
-- Credential retrieval in conjunction with the Struts RCE (IR-002) suggests a **deliberate cloud pivot** as part of a broader attack campaign
-- The `EC2InstanceRole` permissions are unknown but represent the **blast radius** of this incident — a high-privilege role could enable full AWS environment compromise
+- Five server addresses read the `EC2InstanceRole` credentials with the same SDK client (proven)
+- The Amazon SSM agent is the likely source (not linked to a process in the logs)
+- No sign of credential theft was found
+- No request came from the server hacked in IR-002
+- `EC2InstanceRole` never appears as a CloudTrail caller, within the limit above
+- The permissions of `EC2InstanceRole` are unknown
 
 ---
 
@@ -145,21 +129,19 @@ CloudTrail logs in the dataset should be reviewed for API calls made using the `
 
 | Technique | ID | Detail |
 |-----------|----|--------|
-| Unsecured Credentials: Cloud Instance Metadata API | T1552.005 | Direct IMDS query for IAM credentials |
-| Valid Accounts: Cloud Accounts | T1078.004 | Use of stolen IAM credentials for AWS access |
-| Cloud Infrastructure Discovery | T1580 | Instance metadata enumeration as reconnaissance |
+| Unsecured Credentials: Cloud Instance Metadata API | T1552.005 | What the rule watches. No theft found |
 
 ---
 
 ## 7. Recommendations
 
-1. **Enforce IMDSv2 immediately** — IMDSv2 requires a session-oriented PUT request before GET requests are served, blocking SSRF-based IMDS abuse; enforce via EC2 instance metadata options: `HttpTokens: required`
-2. **Rotate EC2InstanceRole credentials** — any temporary credentials retrieved during this window must be considered compromised; rotate by disassociating and re-associating the IAM role
-3. **Audit EC2InstanceRole permissions** — apply least-privilege; the role should only have permissions required for its application function
-4. **Review CloudTrail for credential use** — search for API calls using the `EC2InstanceRole` AccessKeyId values from the IMDS retrieval timeframe
-5. **Enable VPC flow logs** — correlate IMDS queries with outbound connections to determine if credentials were exfiltrated to external infrastructure
-6. **Alert on IMDS credential endpoint access** — any query to `/iam/security-credentials/` should generate a security alert; legitimate applications query this endpoint infrequently and predictably
-7. **Consider instance profile scoping** — where possible, use resource-based policies to restrict which principals can assume the EC2 role
+These are general hardening and tuning steps, not incident response.
+
+1. **Require IMDSv2** (`HttpTokens: required`), after checking that the SDK and agent versions support it. It makes SSRF abuse of the metadata service much harder
+2. **Apply least privilege** to `EC2InstanceRole`
+3. **Alert on role use** in CloudTrail from an address that is not the instance's own (not tested)
+4. **Record S3 data events** if object reads need to be checked
+5. **Tune Rule 05** so that routine SDK requests do not raise an alert (not tested)
 
 ---
 
@@ -167,12 +149,16 @@ CloudTrail logs in the dataset should be reviewed for API calls made using the `
 
 | Type | Value |
 |------|-------|
-| Primary attacker IP | 172.31.12.76 |
-| Secondary attacker IP | 172.16.0.178 |
+| Source addresses | 172.31.12.76, 172.16.0.178, 172.16.0.127, 172.16.0.13, 172.16.0.145 |
+| Client | aws-sdk-go/1.12.20 |
 | Target | 169.254.169.254 (AWS IMDS) |
-| Compromised role | EC2InstanceRole |
+| Role | EC2InstanceRole |
 | Credential endpoint | /latest/meta-data/iam/security-credentials/EC2InstanceRole |
-| Successful retrievals | 32 (172.31.12.76), 17 (172.16.0.178) |
-| IMDS version | v1 (unauthenticated — vulnerable) |
-| Related incident | IR-002 (Struts RCE — likely initial access vector) |
-| Real-world precedent | Capital One breach, 2019 (CVE-2019-11634) |
+| IMDS version | v1 |
+| Verdict | Benign (likely) |
+
+---
+
+## 9. What This Rule Did Not Catch
+
+A separate incident the same day involved the leaked access key of the IAM user `web_admin`. AWS emailed that the key was public on GitHub. It was used from several addresses, mostly 139.198.18.205 between 09:16 and 09:28. All 576 `RunInstances` attempts failed. The key was set to inactive at 09:36:12. This rule watches the metadata service, so it could not see this activity.
